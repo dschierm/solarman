@@ -24,8 +24,32 @@ namespace esphome {
 namespace solarman {
 
 static const char *const TAG = "solarman";
-static const uint16_t RESPONSE_MODBUS_OFFSET = 25;
+static const uint16_t RESPONSE_HEADER_LEN = 11;
+static const uint16_t RESPONSE_PAYLOAD_FIXED_LEN = 14;  // frame_type+status+working+poweron+offset
+static const uint16_t RESPONSE_MODBUS_OFFSET = RESPONSE_HEADER_LEN + RESPONSE_PAYLOAD_FIXED_LEN;  // 25
 static const uint32_t IO_TIMEOUT_MS = 2000;
+
+// Reads until exactly `len` bytes have been collected into `buf`, or
+// `timeout_ms` has elapsed since `start_ms` (millis() at the start of the
+// whole read_register_ call, shared across both header and body reads so
+// one slow logger can't stack up multiple full timeouts). Uses subtraction
+// for the elapsed check so it stays correct across millis() overflow.
+// Returns the number of bytes actually collected (may be < len on timeout /
+// short response / connection close).
+static size_t read_until(socket::Socket *sock, uint8_t *buf, size_t len, uint32_t start_ms, uint32_t timeout_ms) {
+  size_t got = 0;
+  while (got < len && (millis() - start_ms) < timeout_ms) {
+    ssize_t r = sock->read(buf + got, len - got);
+    if (r > 0) {
+      got += static_cast<size_t>(r);
+    } else {
+      // r == 0: connection closed by peer. r < 0: real error, or the
+      // SO_RCVTIMEO timeout expired (EAGAIN/EWOULDBLOCK). Either way, stop.
+      break;
+    }
+  }
+  return got;
+}
 
 void Solarman::setup() {
   ESP_LOGCONFIG(TAG, "Setting up Solarman logger connection to %s:%u", this->ip_address_.c_str(), this->port_);
@@ -157,27 +181,49 @@ bool Solarman::read_register_(SolarmanSensor *sensor, uint32_t &out_value) {
     return false;
   }
 
-  uint8_t response[64];
-  size_t got = 0;
-  uint32_t start = millis();
-  while (got < RESPONSE_MODBUS_OFFSET + 5 && millis() - start < IO_TIMEOUT_MS) {
-    ssize_t r = sock->read(&response[got], sizeof(response) - got);
-    if (r > 0) {
-      got += static_cast<size_t>(r);
-    } else {
-      // r == 0: connection closed by peer. r < 0: real error, or the
-      // SO_RCVTIMEO timeout expired (EAGAIN/EWOULDBLOCK). Either way, stop.
-      break;
-    }
-  }
-  sock->close();
+  // Don't guess the total response size: the V5 header itself declares the
+  // exact payload length, so read the 11-byte header first, then read
+  // exactly as many more bytes as it says to expect. This avoids blocking
+  // for the full I/O timeout on loggers whose actual frame is shorter (or
+  // longer, e.g. the known "double CRC" quirk on some Deye units) than a
+  // fixed guess would assume.
+  uint8_t response[96];
+  uint32_t start_ms = millis();
 
-  if (got < RESPONSE_MODBUS_OFFSET + 5) {
-    ESP_LOGW(TAG, "Register 0x%04X: no/short response (%u bytes)", sensor->get_register(), (unsigned) got);
+  size_t got = read_until(sock.get(), response, RESPONSE_HEADER_LEN, start_ms, IO_TIMEOUT_MS);
+  if (got < RESPONSE_HEADER_LEN) {
+    ESP_LOGW(TAG, "Register 0x%04X: no/short response header (%u bytes)", sensor->get_register(), (unsigned) got);
+    sock->close();
     return false;
   }
   if (response[0] != 0xA5) {
     ESP_LOGW(TAG, "Register 0x%04X: bad start byte 0x%02X", sensor->get_register(), response[0]);
+    sock->close();
+    return false;
+  }
+
+  uint16_t payload_len = static_cast<uint16_t>(response[1]) | (static_cast<uint16_t>(response[2]) << 8);
+  if (payload_len < RESPONSE_PAYLOAD_FIXED_LEN ||
+      static_cast<size_t>(RESPONSE_HEADER_LEN) + payload_len + 2 > sizeof(response)) {
+    ESP_LOGW(TAG, "Register 0x%04X: implausible response length %u", sensor->get_register(), payload_len);
+    sock->close();
+    return false;
+  }
+
+  size_t rest_len = payload_len + 2;  // payload + 2-byte trailer (checksum, end)
+  size_t rest_got = read_until(sock.get(), response + RESPONSE_HEADER_LEN, rest_len, start_ms, IO_TIMEOUT_MS);
+  sock->close();
+  got = RESPONSE_HEADER_LEN + rest_got;
+
+  if (rest_got < rest_len) {
+    ESP_LOGW(TAG, "Register 0x%04X: incomplete response (%u of %u bytes)", sensor->get_register(), (unsigned) got,
+              (unsigned) (RESPONSE_HEADER_LEN + rest_len));
+    return false;
+  }
+
+  uint16_t modbus_len = payload_len - RESPONSE_PAYLOAD_FIXED_LEN;
+  if (modbus_len < 3) {
+    ESP_LOGW(TAG, "Register 0x%04X: response has no Modbus data", sensor->get_register());
     return false;
   }
 
@@ -188,8 +234,9 @@ bool Solarman::read_register_(SolarmanSensor *sensor, uint32_t &out_value) {
     return false;
   }
   uint8_t byte_count = modbus[2];
-  if (RESPONSE_MODBUS_OFFSET + 3u + byte_count > got) {
-    ESP_LOGW(TAG, "Register 0x%04X: incomplete Modbus payload", sensor->get_register());
+  if (3u + byte_count > modbus_len) {
+    ESP_LOGW(TAG, "Register 0x%04X: incomplete Modbus payload (byte_count=%u, have %u)", sensor->get_register(),
+              byte_count, modbus_len);
     return false;
   }
 
