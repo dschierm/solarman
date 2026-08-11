@@ -1,0 +1,163 @@
+#pragma once
+
+#include <vector>
+#include <string>
+#include <cstdlib>
+#include <cstring>
+
+#include "esphome/core/component.h"
+#include "esphome/core/preferences.h"
+#include "esphome/components/sensor/sensor.h"
+#include "esphome/components/text/text.h"
+#include "esphome/components/socket/socket.h"
+
+namespace esphome {
+namespace solarman {
+
+// A single Modbus register exposed as an ESPHome sensor.
+class SolarmanSensor : public sensor::Sensor {
+ public:
+  void set_register(uint16_t reg) { this->register_ = reg; }
+  void set_register_count(uint8_t count) { this->register_count_ = count; }
+  void set_function_code(uint8_t fc) { this->function_code_ = fc; }
+  void set_signed(bool s) { this->is_signed_ = s; }
+  void set_scale(float scale) { this->scale_ = scale; }
+  void set_offset(float offset) { this->offset_ = offset; }
+
+  uint16_t get_register() const { return this->register_; }
+  uint8_t get_register_count() const { return this->register_count_; }
+  uint8_t get_function_code() const { return this->function_code_; }
+
+  // Convert a raw (unsigned, big-endian-assembled) register value into the
+  // final float and publish it.
+  void publish_raw(uint32_t raw_value) {
+    float value;
+    if (this->is_signed_) {
+      if (this->register_count_ >= 2) {
+        value = static_cast<float>(static_cast<int32_t>(raw_value));
+      } else {
+        value = static_cast<float>(static_cast<int16_t>(raw_value));
+      }
+    } else {
+      value = static_cast<float>(raw_value);
+    }
+    value = value * this->scale_ + this->offset_;
+    this->publish_state(value);
+  }
+
+ protected:
+  uint16_t register_{0};
+  uint8_t register_count_{1};
+  uint8_t function_code_{4};
+  bool is_signed_{false};
+  float scale_{1.0f};
+  float offset_{0.0f};
+};
+
+// The hub: owns the TCP connection to the Solarman dongle and polls all
+// registered SolarmanSensor children once per update_interval.
+class Solarman : public PollingComponent {
+ public:
+  // These are also called at runtime by the optional SolarmanIpText /
+  // SolarmanSerialText entities below when the user edits them from the
+  // ESP's own web UI.
+  void set_ip_address(const std::string &ip) { this->ip_address_ = ip; }
+  void set_port(uint16_t port) { this->port_ = port; }
+  void set_serial_number(uint32_t serial) { this->serial_number_ = serial; }
+  void set_modbus_address(uint8_t addr) { this->modbus_address_ = addr; }
+  void register_sensor(SolarmanSensor *sensor) { this->sensors_.push_back(sensor); }
+
+  const std::string &get_ip_address() const { return this->ip_address_; }
+  uint32_t get_serial_number() const { return this->serial_number_; }
+
+  void setup() override;
+  void update() override;
+  void dump_config() override;
+  float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
+
+ protected:
+  bool read_register_(SolarmanSensor *sensor, uint32_t &out_value);
+  uint16_t build_request_(uint8_t *buf, uint8_t slave, uint8_t function, uint16_t reg, uint16_t count);
+  static uint16_t modbus_crc16_(const uint8_t *data, uint16_t len);
+  static uint8_t v5_checksum_(const uint8_t *data, uint16_t len);
+
+  std::string ip_address_;
+  uint16_t port_{8899};
+  uint32_t serial_number_{0};
+  uint8_t modbus_address_{1};
+  uint16_t seq_{0x0001};
+  std::vector<SolarmanSensor *> sensors_;
+};
+
+// Fixed-size, trivially-copyable storage for the IP string flash preference.
+struct SolarmanIpStorage {
+  char ip[16] = {0};
+};
+
+/// Editable "Logger IP Address" text field, shown in ESPHome's built-in web
+/// server (web_server component). Persists to flash so it survives reboots
+/// without Home Assistant or a recompile.
+class SolarmanIpText : public text::Text, public Component {
+ public:
+  void set_parent(Solarman *parent) { this->parent_ = parent; }
+
+  void setup() override {
+    this->pref_ = global_preferences->make_preference<SolarmanIpStorage>(0x536F6C01);
+    SolarmanIpStorage stored{};
+    if (this->pref_.load(&stored) && stored.ip[0] != '\0') {
+      this->parent_->set_ip_address(std::string(stored.ip));
+    }
+    this->publish_state(this->parent_->get_ip_address());
+  }
+
+  float get_setup_priority() const override { return setup_priority::DATA; }
+
+ protected:
+  void control(const std::string &value) override {
+    this->parent_->set_ip_address(value);
+
+    SolarmanIpStorage s{};
+    strncpy(s.ip, value.c_str(), sizeof(s.ip) - 1);
+    this->pref_.save(&s);
+
+    this->publish_state(value);
+  }
+
+  Solarman *parent_{nullptr};
+  ESPPreferenceObject pref_;
+};
+
+/// Editable "Logger Serial Number" text field. Deliberately implemented as
+/// `text`, not `number`: ESPHome's number entity stores its value as a
+/// 32-bit float, which cannot exactly represent a full uint32 serial number
+/// and would silently corrupt it. Persists to flash so it survives reboots
+/// without Home Assistant or a recompile.
+class SolarmanSerialText : public text::Text, public Component {
+ public:
+  void set_parent(Solarman *parent) { this->parent_ = parent; }
+
+  void setup() override {
+    this->pref_ = global_preferences->make_preference<uint32_t>(0x536F6C02);
+    uint32_t stored = 0;
+    if (this->pref_.load(&stored) && stored != 0) {
+      this->parent_->set_serial_number(stored);
+    }
+    this->publish_state(std::to_string(this->parent_->get_serial_number()));
+  }
+
+  float get_setup_priority() const override { return setup_priority::DATA; }
+
+ protected:
+  void control(const std::string &value) override {
+    uint32_t parsed = static_cast<uint32_t>(strtoul(value.c_str(), nullptr, 10));
+    this->parent_->set_serial_number(parsed);
+    this->pref_.save(&parsed);
+    this->publish_state(std::to_string(parsed));
+  }
+
+  Solarman *parent_{nullptr};
+  ESPPreferenceObject pref_;
+};
+
+}  // namespace solarman
+}  // namespace esphome

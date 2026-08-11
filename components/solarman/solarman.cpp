@@ -1,0 +1,220 @@
+#include "solarman.h"
+#include "esphome/core/log.h"
+#include <cstring>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/time.h>
+
+// Solarman "V5" frame format (reverse engineered, see
+// https://pysolarmanv5.readthedocs.io/en/stable/solarmanv5_protocol.html):
+//
+//  Header (11 bytes, little endian):
+//    0xA5 | length(2) | control_code(2) | serial(2) | logger_serial(4)
+//  Request payload (15 bytes + Modbus RTU frame):
+//    frame_type(1)=0x02 | sensor_type(2)=0 | total_working(4)=0 |
+//    power_on(4)=0 | offset(4)=0 | <Modbus RTU frame>
+//  Trailer (2 bytes):
+//    checksum(1) | 0x15
+//
+// Response payload is 14 bytes + Modbus RTU frame (one byte shorter: frame
+// type + status instead of frame type + 2-byte sensor type), so the Modbus
+// RTU frame starts at header(11) + 14 = offset 25 in the raw response.
+
+namespace esphome {
+namespace solarman {
+
+static const char *const TAG = "solarman";
+static const uint16_t RESPONSE_MODBUS_OFFSET = 25;
+static const uint32_t IO_TIMEOUT_MS = 2000;
+
+void Solarman::setup() {
+  ESP_LOGCONFIG(TAG, "Setting up Solarman logger connection to %s:%u", this->ip_address_.c_str(), this->port_);
+}
+
+void Solarman::dump_config() {
+  ESP_LOGCONFIG(TAG, "Solarman:");
+  ESP_LOGCONFIG(TAG, "  Logger IP: %s", this->ip_address_.c_str());
+  ESP_LOGCONFIG(TAG, "  Port: %u", this->port_);
+  ESP_LOGCONFIG(TAG, "  Logger Serial: %u", (unsigned) this->serial_number_);
+  ESP_LOGCONFIG(TAG, "  Modbus Address: %u", this->modbus_address_);
+  ESP_LOGCONFIG(TAG, "  Registered sensors: %u", (unsigned) this->sensors_.size());
+}
+
+uint16_t Solarman::modbus_crc16_(const uint8_t *data, uint16_t len) {
+  uint16_t crc = 0xFFFF;
+  for (uint16_t pos = 0; pos < len; pos++) {
+    crc ^= static_cast<uint16_t>(data[pos]);
+    for (uint8_t i = 0; i < 8; i++) {
+      if (crc & 0x0001) {
+        crc >>= 1;
+        crc ^= 0xA001;
+      } else {
+        crc >>= 1;
+      }
+    }
+  }
+  return crc;
+}
+
+uint8_t Solarman::v5_checksum_(const uint8_t *data, uint16_t len) {
+  uint16_t sum = 0;
+  for (uint16_t i = 0; i < len; i++) {
+    sum += data[i];
+  }
+  return static_cast<uint8_t>(sum & 0xFF);
+}
+
+// Builds a full Solarman V5 request frame (header + payload + trailer) into
+// `buf` (caller must provide at least 32 bytes) and returns its length.
+uint16_t Solarman::build_request_(uint8_t *buf, uint8_t slave, uint8_t function, uint16_t reg, uint16_t count) {
+  // Modbus RTU request frame: addr, function, reg_hi, reg_lo, count_hi, count_lo, crc_lo, crc_hi
+  uint8_t modbus[8];
+  modbus[0] = slave;
+  modbus[1] = function;
+  modbus[2] = static_cast<uint8_t>(reg >> 8);
+  modbus[3] = static_cast<uint8_t>(reg & 0xFF);
+  modbus[4] = static_cast<uint8_t>(count >> 8);
+  modbus[5] = static_cast<uint8_t>(count & 0xFF);
+  uint16_t crc = modbus_crc16_(modbus, 6);
+  modbus[6] = static_cast<uint8_t>(crc & 0xFF);  // Modbus CRC is transmitted low byte first
+  modbus[7] = static_cast<uint8_t>(crc >> 8);
+  const uint8_t modbus_len = sizeof(modbus);
+
+  const uint16_t payload_len = 15 + modbus_len;  // fixed request payload fields + Modbus frame
+  uint16_t idx = 0;
+
+  buf[idx++] = 0xA5;                                  // Start
+  buf[idx++] = static_cast<uint8_t>(payload_len & 0xFF);  // Length (LE)
+  buf[idx++] = static_cast<uint8_t>(payload_len >> 8);
+  buf[idx++] = 0x10;                                  // Control code 0x4510 (LE bytes: 0x10, 0x45)
+  buf[idx++] = 0x45;
+  buf[idx++] = static_cast<uint8_t>(this->seq_ & 0xFF);   // Serial/sequence (LE)
+  buf[idx++] = static_cast<uint8_t>(this->seq_ >> 8);
+  buf[idx++] = static_cast<uint8_t>(this->serial_number_ & 0xFF);         // Logger serial (LE)
+  buf[idx++] = static_cast<uint8_t>((this->serial_number_ >> 8) & 0xFF);
+  buf[idx++] = static_cast<uint8_t>((this->serial_number_ >> 16) & 0xFF);
+  buf[idx++] = static_cast<uint8_t>((this->serial_number_ >> 24) & 0xFF);
+
+  buf[idx++] = 0x02;  // Frame type: solar inverter
+  buf[idx++] = 0x00;  // Sensor type (LE, 2 bytes)
+  buf[idx++] = 0x00;
+  buf[idx++] = 0x00;  // Total working time (4 bytes)
+  buf[idx++] = 0x00;
+  buf[idx++] = 0x00;
+  buf[idx++] = 0x00;
+  buf[idx++] = 0x00;  // Power on time (4 bytes)
+  buf[idx++] = 0x00;
+  buf[idx++] = 0x00;
+  buf[idx++] = 0x00;
+  buf[idx++] = 0x00;  // Offset time (4 bytes)
+  buf[idx++] = 0x00;
+  buf[idx++] = 0x00;
+  buf[idx++] = 0x00;
+
+  memcpy(&buf[idx], modbus, modbus_len);
+  idx += modbus_len;
+
+  uint8_t checksum = v5_checksum_(&buf[1], idx - 1);  // everything after Start, before checksum/end
+  buf[idx++] = checksum;
+  buf[idx++] = 0x15;  // End
+
+  this->seq_++;
+  return idx;
+}
+
+bool Solarman::read_register_(SolarmanSensor *sensor, uint32_t &out_value) {
+  // Uses ESPHome's portable socket wrapper (esphome/components/socket) instead
+  // of Arduino's WiFiClient, so this works under both `framework: arduino` and
+  // `framework: esp-idf`.
+  auto sock = socket::socket(AF_INET, SOCK_STREAM, 0);
+  if (!sock) {
+    ESP_LOGW(TAG, "Could not create socket");
+    return false;
+  }
+
+  struct timeval tv {};
+  tv.tv_sec = IO_TIMEOUT_MS / 1000;
+  tv.tv_usec = (IO_TIMEOUT_MS % 1000) * 1000;
+  sock->setsockopt(SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  sock->setsockopt(SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+  struct sockaddr_in addr {};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(this->port_);
+  addr.sin_addr.s_addr = inet_addr(this->ip_address_.c_str());
+
+  if (sock->connect(reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
+    ESP_LOGW(TAG, "Could not connect to logger at %s:%u", this->ip_address_.c_str(), this->port_);
+    return false;
+  }
+
+  uint8_t request[32];
+  uint16_t req_len = this->build_request_(request, this->modbus_address_, sensor->get_function_code(),
+                                           sensor->get_register(), sensor->get_register_count());
+  if (sock->write(request, req_len) != req_len) {
+    ESP_LOGW(TAG, "Register 0x%04X: short write to logger", sensor->get_register());
+    sock->close();
+    return false;
+  }
+
+  uint8_t response[64];
+  size_t got = 0;
+  uint32_t start = millis();
+  while (got < RESPONSE_MODBUS_OFFSET + 5 && millis() - start < IO_TIMEOUT_MS) {
+    ssize_t r = sock->read(&response[got], sizeof(response) - got);
+    if (r > 0) {
+      got += static_cast<size_t>(r);
+    } else {
+      // r == 0: connection closed by peer. r < 0: real error, or the
+      // SO_RCVTIMEO timeout expired (EAGAIN/EWOULDBLOCK). Either way, stop.
+      break;
+    }
+  }
+  sock->close();
+
+  if (got < RESPONSE_MODBUS_OFFSET + 5) {
+    ESP_LOGW(TAG, "Register 0x%04X: no/short response (%u bytes)", sensor->get_register(), (unsigned) got);
+    return false;
+  }
+  if (response[0] != 0xA5) {
+    ESP_LOGW(TAG, "Register 0x%04X: bad start byte 0x%02X", sensor->get_register(), response[0]);
+    return false;
+  }
+
+  const uint8_t *modbus = &response[RESPONSE_MODBUS_OFFSET];
+  uint8_t function = modbus[1];
+  if (function & 0x80) {
+    ESP_LOGW(TAG, "Register 0x%04X: Modbus exception 0x%02X", sensor->get_register(), modbus[2]);
+    return false;
+  }
+  uint8_t byte_count = modbus[2];
+  if (RESPONSE_MODBUS_OFFSET + 3u + byte_count > got) {
+    ESP_LOGW(TAG, "Register 0x%04X: incomplete Modbus payload", sensor->get_register());
+    return false;
+  }
+
+  uint32_t value = 0;
+  for (uint8_t i = 0; i < byte_count; i++) {
+    value = (value << 8) | modbus[3 + i];
+  }
+  out_value = value;
+  return true;
+}
+
+void Solarman::update() {
+  if (this->ip_address_.empty() || this->serial_number_ == 0) {
+    // Not configured yet (e.g. first boot before the user has set IP/serial
+    // via the web UI) -- skip polling instead of spamming failed connects.
+    return;
+  }
+  for (auto *sensor : this->sensors_) {
+    uint32_t value = 0;
+    if (this->read_register_(sensor, value)) {
+      sensor->publish_raw(value);
+    }
+    delay(100);  // give the logger a breather between requests
+  }
+}
+
+}  // namespace solarman
+}  // namespace esphome

@@ -1,0 +1,102 @@
+esphome:
+  name: solarman-bridge
+
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino   # required: this component uses Arduino's WiFiClient
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+logger:
+ota:
+  platform: esphome
+
+# Home Assistant's native API is NOT required for this to work -- leave it
+# out (or keep it, it's harmless either way) if you only want the ESP's own
+# web UI below.
+# api:
+
+# ESPHome's built-in web server. This is what lets you configure and monitor
+# everything from a browser at http://<device-ip>/ with no Home Assistant
+# involved at all.
+web_server:
+  version: 3
+  # Uncomment to require a login for the web UI:
+  # auth:
+  #   username: admin
+  #   password: !secret web_server_password
+
+# Point at the folder containing components/solarman (relative to this file,
+# or use a github source once you push this to your own repo, e.g.:
+# external_components:
+#   - source: github://yourname/your-repo@main
+#     components: [solarman]
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [solarman]
+
+solarman:
+  id: my_logger
+  # ip_address / serial_number are intentionally left unset here: set them
+  # from the web UI (Logger IP Address / Logger Serial Number fields below)
+  # after first boot. They're persisted to flash, so this only needs doing
+  # once. You can still hardcode fallback defaults here if you want, e.g.:
+  # ip_address: 192.168.1.50
+  # serial_number: 1234567890
+  port: 8899
+  modbus_address: 1      # inverter's Modbus slave id, usually 1
+  update_interval: 15s
+
+text:
+  - platform: solarman
+    solarman_id: my_logger
+    type: ip_address
+    name: "Logger IP Address"
+    icon: "mdi:ip-network"
+
+  - platform: solarman
+    solarman_id: my_logger
+    type: serial_number
+    name: "Logger Serial Number"
+    icon: "mdi:identifier"
+
+sensor:
+  # --- Examples only: exact registers/scale depend on your inverter model
+  # and firmware. Verify against your inverter's Modbus register map (Deye,
+  # Bosswerk, etc. all differ) before trusting these values. ---
+
+  - platform: solarman
+    solarman_id: my_logger
+    name: "Battery SOC"
+    register: 588
+    function_code: 3       # holding register
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    device_class: battery
+    state_class: measurement
+
+  - platform: solarman
+    solarman_id: my_logger
+    name: "Battery Power"
+    register: 590
+    function_code: 3
+    signed: true
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+
+  - platform: solarman
+    solarman_id: my_logger
+    name: "PV1 Power"
+    register: 672
+    function_code: 4       # input register
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
