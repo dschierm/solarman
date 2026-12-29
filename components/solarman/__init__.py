@@ -13,6 +13,7 @@ from esphome.const import CONF_ID, CONF_IP_ADDRESS, CONF_PORT
 
 CODEOWNERS = ["@you"]
 DEPENDENCIES = ["network"]
+AUTO_LOAD = ["socket"]
 MULTI_CONF = True
 
 solarman_ns = cg.esphome_ns.namespace("solarman")
