@@ -1,6 +1,7 @@
 #include "solarman.h"
 #include "esphome/core/log.h"
 #include "esphome/core/hal.h"
+#include <algorithm>
 #include <cstring>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -29,6 +30,11 @@ static const uint16_t RESPONSE_HEADER_LEN = 11;
 static const uint16_t RESPONSE_PAYLOAD_FIXED_LEN = 14;  // frame_type+status+working+poweron+offset
 static const uint16_t RESPONSE_MODBUS_OFFSET = RESPONSE_HEADER_LEN + RESPONSE_PAYLOAD_FIXED_LEN;  // 25
 static const uint32_t IO_TIMEOUT_MS = 2000;
+// Registers this close together are fetched in one request; the unused ones in
+// between are simply ignored.
+static const uint16_t MAX_REGISTER_GAP = 16;
+static const uint16_t MAX_BLOCK_REGISTERS = 60;
+static const uint32_t BLOCK_PAUSE_MS = 100;  // give the logger a breather between requests
 
 // Formats a raw frame as "A5 10 00 ..." for the log. Local helper because
 // ESPHome's own hex formatting functions differ between releases.
@@ -69,6 +75,34 @@ static size_t read_until(socket::Socket *sock, uint8_t *buf, size_t len, uint32_
 
 void Solarman::setup() {
   ESP_LOGCONFIG(TAG, "Setting up Solarman logger connection to %s:%u", this->ip_address_.c_str(), this->port_);
+  this->build_blocks_();
+}
+
+void Solarman::build_blocks_() {
+  std::sort(this->sensors_.begin(), this->sensors_.end(), [](const SolarmanSensor *a, const SolarmanSensor *b) {
+    if (a->get_function_code() != b->get_function_code())
+      return a->get_function_code() < b->get_function_code();
+    return a->get_register() < b->get_register();
+  });
+
+  this->blocks_.clear();
+  for (size_t i = 0; i < this->sensors_.size(); i++) {
+    const auto *sensor = this->sensors_[i];
+    const uint32_t start = sensor->get_register();
+    const uint32_t end = start + sensor->get_register_count();  // exclusive
+    if (!this->blocks_.empty()) {
+      auto &block = this->blocks_.back();
+      const uint32_t block_end = static_cast<uint32_t>(block.start) + block.count;
+      const uint32_t new_end = std::max(block_end, end);
+      if (block.function_code == sensor->get_function_code() && start <= block_end + MAX_REGISTER_GAP &&
+          new_end - block.start <= MAX_BLOCK_REGISTERS) {
+        block.count = static_cast<uint16_t>(new_end - block.start);
+        block.sensor_count++;
+        continue;
+      }
+    }
+    this->blocks_.push_back({sensor->get_function_code(), sensor->get_register(), sensor->get_register_count(), i, 1});
+  }
 }
 
 void Solarman::dump_config() {
@@ -78,6 +112,10 @@ void Solarman::dump_config() {
   ESP_LOGCONFIG(TAG, "  Logger Serial: %u", (unsigned) this->serial_number_);
   ESP_LOGCONFIG(TAG, "  Modbus Address: %u", this->modbus_address_);
   ESP_LOGCONFIG(TAG, "  Registered sensors: %u", (unsigned) this->sensors_.size());
+  for (const auto &block : this->blocks_) {
+    ESP_LOGCONFIG(TAG, "  Read: function %u, registers %u-%u, %u sensors", block.function_code, block.start,
+                  block.start + block.count - 1, (unsigned) block.sensor_count);
+  }
 }
 
 uint16_t Solarman::modbus_crc16_(const uint8_t *data, uint16_t len) {
@@ -162,14 +200,15 @@ uint16_t Solarman::build_request_(uint8_t *buf, uint8_t slave, uint8_t function,
   return idx;
 }
 
-bool Solarman::read_register_(SolarmanSensor *sensor, uint32_t &out_value) {
+ReadResult Solarman::read_block_(const RegisterBlock &block, uint16_t *out) {
+  const uint16_t reg = block.start;
   // Uses ESPHome's portable socket wrapper (esphome/components/socket) instead
   // of Arduino's WiFiClient, so this works under both `framework: arduino` and
   // `framework: esp-idf`.
   auto sock = socket::socket(AF_INET, SOCK_STREAM, 0);
   if (!sock) {
     ESP_LOGW(TAG, "Could not create socket");
-    return false;
+    return ReadResult::UNREACHABLE;
   }
 
   struct timeval tv {};
@@ -185,16 +224,16 @@ bool Solarman::read_register_(SolarmanSensor *sensor, uint32_t &out_value) {
 
   if (sock->connect(reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
     ESP_LOGW(TAG, "Could not connect to logger at %s:%u", this->ip_address_.c_str(), this->port_);
-    return false;
+    return ReadResult::UNREACHABLE;
   }
 
   uint8_t request[32];
-  uint16_t req_len = this->build_request_(request, this->modbus_address_, sensor->get_function_code(),
-                                           sensor->get_register(), sensor->get_register_count());
+  uint16_t req_len = this->build_request_(request, this->modbus_address_, block.function_code,
+                                           reg, block.count);
   if (sock->write(request, req_len) != req_len) {
-    ESP_LOGW(TAG, "Register 0x%04X: short write to logger", sensor->get_register());
+    ESP_LOGW(TAG, "Register 0x%04X: short write to logger", reg);
     sock->close();
-    return false;
+    return ReadResult::UNREACHABLE;
   }
 
   // Don't guess the total response size: the V5 header itself declares the
@@ -203,41 +242,40 @@ bool Solarman::read_register_(SolarmanSensor *sensor, uint32_t &out_value) {
   // for the full I/O timeout on loggers whose actual frame is shorter (or
   // longer, e.g. the known "double CRC" quirk on some Deye units) than a
   // fixed guess would assume.
-  uint8_t response[96];
+  uint8_t response[200];
   uint32_t start_ms = millis();
 
   size_t got = read_until(sock.get(), response, RESPONSE_HEADER_LEN, start_ms, IO_TIMEOUT_MS);
   if (got < RESPONSE_HEADER_LEN) {
-    ESP_LOGW(TAG, "Register 0x%04X: no/short response header (%u bytes)", sensor->get_register(), (unsigned) got);
+    ESP_LOGW(TAG, "Register 0x%04X: no/short response header (%u bytes)", reg, (unsigned) got);
     sock->close();
-    return false;
+    return ReadResult::UNREACHABLE;
   }
   if (response[0] != 0xA5) {
-    ESP_LOGW(TAG, "Register 0x%04X: bad start byte 0x%02X", sensor->get_register(), response[0]);
+    ESP_LOGW(TAG, "Register 0x%04X: bad start byte 0x%02X", reg, response[0]);
     sock->close();
-    return false;
+    return ReadResult::UNREACHABLE;
   }
 
   uint16_t payload_len = static_cast<uint16_t>(response[1]) | (static_cast<uint16_t>(response[2]) << 8);
   if (payload_len < RESPONSE_PAYLOAD_FIXED_LEN ||
       static_cast<size_t>(RESPONSE_HEADER_LEN) + payload_len + 2 > sizeof(response)) {
-    ESP_LOGW(TAG, "Register 0x%04X: implausible response length %u, header: %s", sensor->get_register(), payload_len,
+    ESP_LOGW(TAG, "Register 0x%04X: implausible response length %u, header: %s", reg, payload_len,
              frame_to_hex(response, RESPONSE_HEADER_LEN).c_str());
     sock->close();
-    return false;
+    return ReadResult::UNREACHABLE;
   }
 
   size_t rest_len = payload_len + 2;  // payload + 2-byte trailer (checksum, end)
   size_t rest_got = read_until(sock.get(), response + RESPONSE_HEADER_LEN, rest_len, start_ms, IO_TIMEOUT_MS);
   sock->close();
   got = RESPONSE_HEADER_LEN + rest_got;
-  const uint16_t reg = sensor->get_register();
   ESP_LOGV(TAG, "Register 0x%04X: response %s", reg, frame_to_hex(response, got).c_str());
 
   if (rest_got < rest_len) {
     ESP_LOGW(TAG, "Register 0x%04X: incomplete response (%u of %u bytes): %s", reg, (unsigned) got,
              (unsigned) (RESPONSE_HEADER_LEN + rest_len), frame_to_hex(response, got).c_str());
-    return false;
+    return ReadResult::UNREACHABLE;
   }
 
   // Control code of a data response is 0x1510 (LE bytes 0x10, 0x15). Anything
@@ -245,7 +283,7 @@ bool Solarman::read_register_(SolarmanSensor *sensor, uint32_t &out_value) {
   if (response[3] != 0x10 || response[4] != 0x15) {
     ESP_LOGW(TAG, "Register 0x%04X: unexpected control code 0x%02X%02X: %s", reg, response[4], response[3],
              frame_to_hex(response, got).c_str());
-    return false;
+    return ReadResult::FAILED;
   }
 
   uint16_t modbus_len = payload_len - RESPONSE_PAYLOAD_FIXED_LEN;
@@ -263,43 +301,42 @@ bool Solarman::read_register_(SolarmanSensor *sensor, uint32_t &out_value) {
                "Register 0x%04X: wrong logger serial number: configured %u, but the logger reports %u. "
                "Use the logger's serial, not the inverter's",
                reg, (unsigned) this->serial_number_, (unsigned) logger_serial);
+      return ReadResult::UNREACHABLE;
     } else {
       ESP_LOGW(TAG, "Register 0x%04X: logger returned error code 0x%02X instead of data: %s", reg,
                modbus_len > 0 ? modbus[0] : 0, frame_to_hex(response, got).c_str());
     }
-    return false;
+    return ReadResult::FAILED;
   }
 
   uint8_t function = modbus[1];
   if (function & 0x80) {
     ESP_LOGW(TAG, "Register 0x%04X: Modbus exception 0x%02X", reg, modbus[2]);
-    return false;
+    return ReadResult::FAILED;
   }
-  if (modbus[0] != this->modbus_address_ || function != sensor->get_function_code()) {
+  if (modbus[0] != this->modbus_address_ || function != block.function_code) {
     ESP_LOGW(TAG, "Register 0x%04X: reply for addr %u fc %u, expected addr %u fc %u: %s", reg, modbus[0], function,
-             this->modbus_address_, sensor->get_function_code(), frame_to_hex(response, got).c_str());
-    return false;
+             this->modbus_address_, block.function_code, frame_to_hex(response, got).c_str());
+    return ReadResult::FAILED;
   }
   uint8_t byte_count = modbus[2];
-  if (3u + byte_count + 2u > modbus_len) {
-    ESP_LOGW(TAG, "Register 0x%04X: incomplete Modbus payload (byte_count=%u, have %u): %s", reg, byte_count,
+  if (byte_count != block.count * 2 || 3u + byte_count + 2u > modbus_len) {
+    ESP_LOGW(TAG, "Register 0x%04X: unexpected Modbus payload (byte_count=%u, have %u): %s", reg, byte_count,
              modbus_len, frame_to_hex(response, got).c_str());
-    return false;
+    return ReadResult::FAILED;
   }
   uint16_t crc = modbus_crc16_(modbus, 3 + byte_count);
   uint16_t rx_crc = static_cast<uint16_t>(modbus[3 + byte_count]) |
                     (static_cast<uint16_t>(modbus[4 + byte_count]) << 8);
   if (crc != rx_crc) {
     ESP_LOGW(TAG, "Register 0x%04X: Modbus CRC mismatch: %s", reg, frame_to_hex(response, got).c_str());
-    return false;
+    return ReadResult::FAILED;
   }
 
-  uint32_t value = 0;
-  for (uint8_t i = 0; i < byte_count; i++) {
-    value = (value << 8) | modbus[3 + i];
+  for (uint16_t i = 0; i < block.count; i++) {
+    out[i] = static_cast<uint16_t>((modbus[3 + 2 * i] << 8) | modbus[4 + 2 * i]);
   }
-  out_value = value;
-  return true;
+  return ReadResult::OK;
 }
 
 void Solarman::update() {
@@ -308,13 +345,31 @@ void Solarman::update() {
     // via the web UI) -- skip polling instead of spamming failed connects.
     return;
   }
-  for (auto *sensor : this->sensors_) {
-    uint32_t value = 0;
-    if (this->read_register_(sensor, value)) {
-      sensor->publish_raw(value);
-    }
-    delay(100);  // give the logger a breather between requests
+  if (this->polling_ || this->blocks_.empty()) {
+    return;  // previous round still running
   }
+  this->polling_ = true;
+  this->next_block_ = 0;
+  this->read_next_block_();
+}
+
+// Reads one block, then returns to the main loop before the next one so that
+// WiFi, the web server etc. get their turn in between.
+void Solarman::read_next_block_() {
+  const RegisterBlock &block = this->blocks_[this->next_block_++];
+  uint16_t values[MAX_BLOCK_REGISTERS];
+  const ReadResult result = this->read_block_(block, values);
+  if (result == ReadResult::OK) {
+    for (size_t i = 0; i < block.sensor_count; i++) {
+      auto *sensor = this->sensors_[block.first_sensor + i];
+      sensor->publish_registers(&values[sensor->get_register() - block.start]);
+    }
+  }
+  if (result == ReadResult::UNREACHABLE || this->next_block_ >= this->blocks_.size()) {
+    this->polling_ = false;
+    return;
+  }
+  this->set_timeout("next_block", BLOCK_PAUSE_MS, [this]() { this->read_next_block_(); });
 }
 
 }  // namespace solarman

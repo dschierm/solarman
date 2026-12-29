@@ -1,0 +1,443 @@
+# Sensors for Deye three-phase low-voltage hybrid inverters (SUN-xK-SG0xLP3).
+# Needs a `solarman:` block in the main config; see example.yaml.
+#
+# Battery power/current: positive = discharging, negative = charging.
+# Register map: https://github.com/davidrapan/ha-solarman (deye_p3.yaml)
+
+sensor:
+  # --- Battery ---
+
+  - platform: solarman
+    name: "Battery SOC"
+    register: 588
+    function_code: 3
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    device_class: battery
+    state_class: measurement
+
+  - platform: solarman
+    name: "Battery Power"
+    register: 590
+    function_code: 3
+    signed: true
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+
+  - platform: solarman
+    name: "Battery Voltage"
+    register: 587
+    function_code: 3
+    scale: 0.01
+    unit_of_measurement: "V"
+    accuracy_decimals: 2
+    device_class: voltage
+    state_class: measurement
+
+  - platform: solarman
+    name: "Battery Current"
+    register: 591
+    function_code: 3
+    signed: true
+    scale: 0.01
+    unit_of_measurement: "A"
+    accuracy_decimals: 2
+    device_class: current
+    state_class: measurement
+
+  - platform: solarman
+    name: "Battery Temperature"
+    register: 586
+    function_code: 3
+    scale: 0.1
+    offset: -100
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    device_class: temperature
+    state_class: measurement
+
+  - platform: solarman
+    name: "Battery Charge Today"
+    register: 514
+    function_code: 3
+    scale: 0.1
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+
+  - platform: solarman
+    name: "Battery Discharge Today"
+    register: 515
+    function_code: 3
+    scale: 0.1
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+
+  - platform: solarman
+    name: "Battery Charge Total"
+    register: 516
+    register_count: 2
+    word_order: low_first
+    function_code: 3
+    scale: 0.1
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+
+  - platform: solarman
+    name: "Battery Discharge Total"
+    register: 518
+    register_count: 2
+    word_order: low_first
+    function_code: 3
+    scale: 0.1
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+
+  # --- Solar ---
+
+  - platform: solarman
+    name: "PV1 Power"
+    register: 672
+    function_code: 3
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+
+  - platform: solarman
+    name: "PV1 Voltage"
+    register: 676
+    function_code: 3
+    scale: 0.1
+    unit_of_measurement: "V"
+    accuracy_decimals: 1
+    device_class: voltage
+    state_class: measurement
+
+  - platform: solarman
+    name: "PV1 Current"
+    register: 677
+    function_code: 3
+    scale: 0.1
+    unit_of_measurement: "A"
+    accuracy_decimals: 1
+    device_class: current
+    state_class: measurement
+
+  - platform: solarman
+    name: "PV2 Power"
+    register: 673
+    function_code: 3
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+
+  - platform: solarman
+    name: "PV2 Voltage"
+    register: 678
+    function_code: 3
+    scale: 0.1
+    unit_of_measurement: "V"
+    accuracy_decimals: 1
+    device_class: voltage
+    state_class: measurement
+
+  - platform: solarman
+    name: "PV2 Current"
+    register: 679
+    function_code: 3
+    scale: 0.1
+    unit_of_measurement: "A"
+    accuracy_decimals: 1
+    device_class: current
+    state_class: measurement
+
+  - platform: solarman
+    name: "PV Energy Today"
+    register: 529
+    function_code: 3
+    scale: 0.1
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+
+  - platform: solarman
+    name: "PV Energy Total"
+    register: 534
+    register_count: 2
+    word_order: low_first
+    function_code: 3
+    scale: 0.1
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+
+  # --- Grid (power: positive = import, negative = export) ---
+
+  - platform: solarman
+    name: "Grid Power"
+    register: 625
+    function_code: 3
+    signed: true
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+
+  - platform: solarman
+    name: "Grid L1 Power"
+    register: 622
+    function_code: 3
+    signed: true
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+
+  - platform: solarman
+    name: "Grid L2 Power"
+    register: 623
+    function_code: 3
+    signed: true
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+
+  - platform: solarman
+    name: "Grid L3 Power"
+    register: 624
+    function_code: 3
+    signed: true
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+
+  - platform: solarman
+    name: "Grid L1 Voltage"
+    register: 598
+    function_code: 3
+    scale: 0.1
+    unit_of_measurement: "V"
+    accuracy_decimals: 1
+    device_class: voltage
+    state_class: measurement
+
+  - platform: solarman
+    name: "Grid L2 Voltage"
+    register: 599
+    function_code: 3
+    scale: 0.1
+    unit_of_measurement: "V"
+    accuracy_decimals: 1
+    device_class: voltage
+    state_class: measurement
+
+  - platform: solarman
+    name: "Grid L3 Voltage"
+    register: 600
+    function_code: 3
+    scale: 0.1
+    unit_of_measurement: "V"
+    accuracy_decimals: 1
+    device_class: voltage
+    state_class: measurement
+
+  - platform: solarman
+    name: "Grid Frequency"
+    register: 609
+    function_code: 3
+    scale: 0.01
+    unit_of_measurement: "Hz"
+    accuracy_decimals: 2
+    device_class: frequency
+    state_class: measurement
+
+  - platform: solarman
+    name: "Grid Import Today"
+    register: 520
+    function_code: 3
+    scale: 0.1
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+
+  - platform: solarman
+    name: "Grid Export Today"
+    register: 521
+    function_code: 3
+    scale: 0.1
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+
+  - platform: solarman
+    name: "Grid Import Total"
+    register: 522
+    register_count: 2
+    word_order: low_first
+    function_code: 3
+    scale: 0.1
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+
+  - platform: solarman
+    name: "Grid Export Total"
+    register: 524
+    register_count: 2
+    word_order: low_first
+    function_code: 3
+    scale: 0.1
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+
+  # --- House load ---
+
+  - platform: solarman
+    name: "Load Power"
+    register: 653
+    function_code: 3
+    signed: true
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+
+  - platform: solarman
+    name: "Load L1 Power"
+    register: 650
+    function_code: 3
+    signed: true
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+
+  - platform: solarman
+    name: "Load L2 Power"
+    register: 651
+    function_code: 3
+    signed: true
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+
+  - platform: solarman
+    name: "Load L3 Power"
+    register: 652
+    function_code: 3
+    signed: true
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+
+  - platform: solarman
+    name: "Load Energy Today"
+    register: 526
+    function_code: 3
+    scale: 0.1
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+
+  - platform: solarman
+    name: "Load Energy Total"
+    register: 527
+    register_count: 2
+    word_order: low_first
+    function_code: 3
+    scale: 0.1
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+
+  # --- Generator port (also used for micro-inverters) ---
+
+  - platform: solarman
+    name: "Generator Power"
+    register: 667
+    function_code: 3
+    signed: true
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+
+  - platform: solarman
+    name: "Generator Energy Today"
+    register: 536
+    function_code: 3
+    scale: 0.1
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+
+  - platform: solarman
+    name: "Generator Energy Total"
+    register: 537
+    register_count: 2
+    word_order: low_first
+    function_code: 3
+    scale: 0.1
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 1
+    device_class: energy
+    state_class: total_increasing
+
+  # --- Inverter ---
+
+  - platform: solarman
+    name: "Inverter Output Power"
+    register: 636
+    function_code: 3
+    signed: true
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+
+  - platform: solarman
+    name: "Inverter DC Temperature"
+    register: 540
+    function_code: 3
+    scale: 0.1
+    offset: -100
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    device_class: temperature
+    state_class: measurement
+
+  - platform: solarman
+    name: "Inverter AC Temperature"
+    register: 541
+    function_code: 3
+    scale: 0.1
+    offset: -100
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    device_class: temperature
+    state_class: measurement

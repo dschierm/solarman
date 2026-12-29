@@ -49,6 +49,34 @@ framework-specific networking).
 Set the logger's IP and serial number from `http://<device-ip>/` after first
 boot — no recompile needed, values persist to flash.
 
+## Ready-made sensors: Deye SG0xLP3 three-phase hybrid
+
+Instead of writing the sensors yourself, load the package with battery, solar,
+grid, load, generator and energy sensors:
+
+```yaml
+packages:
+  deye:
+    url: https://github.com/dschierm/solarman
+    ref: main
+    files: [packages/deye_sg0xlp3.yaml]
+    refresh: 0s
+```
+
+## Sensor options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `register` | required | First register |
+| `register_count` | `1` | `2` for 32-bit values |
+| `word_order` | `high_first` | `low_first` if the low half of a 32-bit value comes first (Deye) |
+| `function_code` | `4` | `3` = holding, `4` = input registers |
+| `signed` | `false` | Value can be negative |
+| `scale`, `offset` | `1`, `0` | Published value = raw * scale + offset |
+
+Registers up to 16 apart are fetched together (at most 60 per request), so
+many sensors cost only a few requests per update.
+
 ## Protocol notes
 
 Frame format reverse-engineered / documented at

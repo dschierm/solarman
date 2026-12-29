@@ -20,6 +20,7 @@ class SolarmanSensor : public sensor::Sensor {
   void set_register(uint16_t reg) { this->register_ = reg; }
   void set_register_count(uint8_t count) { this->register_count_ = count; }
   void set_function_code(uint8_t fc) { this->function_code_ = fc; }
+  void set_low_word_first(bool low_first) { this->low_word_first_ = low_first; }
   void set_signed(bool s) { this->is_signed_ = s; }
   void set_scale(float scale) { this->scale_ = scale; }
   void set_offset(float offset) { this->offset_ = offset; }
@@ -28,8 +29,17 @@ class SolarmanSensor : public sensor::Sensor {
   uint8_t get_register_count() const { return this->register_count_; }
   uint8_t get_function_code() const { return this->function_code_; }
 
-  // Convert a raw (unsigned, big-endian-assembled) register value into the
-  // final float and publish it.
+  // Assemble this sensor's value from its registers and publish it.
+  void publish_registers(const uint16_t *regs) {
+    uint32_t raw = regs[0];
+    if (this->register_count_ >= 2) {
+      raw = this->low_word_first_ ? (static_cast<uint32_t>(regs[1]) << 16) | regs[0]
+                                  : (static_cast<uint32_t>(regs[0]) << 16) | regs[1];
+    }
+    this->publish_raw(raw);
+  }
+
+  // Convert a raw (unsigned) register value into the final float and publish it.
   void publish_raw(uint32_t raw_value) {
     float value;
     if (this->is_signed_) {
@@ -49,13 +59,30 @@ class SolarmanSensor : public sensor::Sensor {
   uint16_t register_{0};
   uint8_t register_count_{1};
   uint8_t function_code_{4};
+  bool low_word_first_{false};
   bool is_signed_{false};
   float scale_{1.0f};
   float offset_{0.0f};
 };
 
-// The hub: owns the TCP connection to the Solarman dongle and polls all
-// registered SolarmanSensor children once per update_interval.
+// A run of nearby registers fetched with a single Modbus request, and the
+// slice of the (sorted) sensor list that it serves.
+struct RegisterBlock {
+  uint8_t function_code;
+  uint16_t start;
+  uint16_t count;
+  size_t first_sensor;
+  size_t sensor_count;
+};
+
+enum class ReadResult : uint8_t {
+  OK,
+  FAILED,       // this block failed, others may still work
+  UNREACHABLE,  // logger not reachable or refusing us: pointless to go on
+};
+
+// The hub: talks to the Solarman dongle and polls all registered
+// SolarmanSensor children once per update_interval, one block at a time.
 class Solarman : public PollingComponent {
  public:
   // These are also called at runtime by the optional SolarmanIpText /
@@ -76,7 +103,10 @@ class Solarman : public PollingComponent {
   float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
 
  protected:
-  bool read_register_(SolarmanSensor *sensor, uint32_t &out_value);
+  void build_blocks_();
+  void read_next_block_();
+  // Reads block.count registers into out.
+  ReadResult read_block_(const RegisterBlock &block, uint16_t *out);
   uint16_t build_request_(uint8_t *buf, uint8_t slave, uint8_t function, uint16_t reg, uint16_t count);
   static uint16_t modbus_crc16_(const uint8_t *data, uint16_t len);
   static uint8_t v5_checksum_(const uint8_t *data, uint16_t len);
@@ -87,6 +117,9 @@ class Solarman : public PollingComponent {
   uint8_t modbus_address_{1};
   uint16_t seq_{0x0001};
   std::vector<SolarmanSensor *> sensors_;
+  std::vector<RegisterBlock> blocks_;
+  size_t next_block_{0};
+  bool polling_{false};
 };
 
 // Fixed-size, trivially-copyable storage for the IP string flash preference.

@@ -4,7 +4,7 @@ esphome:
 esp32:
   board: esp32dev
   framework:
-    type: arduino   # required: this component uses Arduino's WiFiClient
+    type: esp-idf   # arduino works too
 
 wifi:
   ssid: !secret wifi_ssid
@@ -12,7 +12,7 @@ wifi:
 
 logger:
 ota:
-  platform: esphome
+  - platform: esphome
 
 # Home Assistant's native API is NOT required for this to work -- leave it
 # out (or keep it, it's harmless either way) if you only want the ESP's own
@@ -65,38 +65,7 @@ text:
     name: "Logger Serial Number"
     icon: "mdi:identifier"
 
-sensor:
-  # --- Examples only: exact registers/scale depend on your inverter model
-  # and firmware. Verify against your inverter's Modbus register map (Deye,
-  # Bosswerk, etc. all differ) before trusting these values. ---
-
-  - platform: solarman
-    solarman_id: my_logger
-    name: "Battery SOC"
-    register: 588
-    function_code: 3       # holding register
-    unit_of_measurement: "%"
-    accuracy_decimals: 0
-    device_class: battery
-    state_class: measurement
-
-  - platform: solarman
-    solarman_id: my_logger
-    name: "Battery Power"
-    register: 590
-    function_code: 3
-    signed: true
-    unit_of_measurement: "W"
-    accuracy_decimals: 0
-    device_class: power
-    state_class: measurement
-
-  - platform: solarman
-    solarman_id: my_logger
-    name: "PV1 Power"
-    register: 672
-    function_code: 4       # input register
-    unit_of_measurement: "W"
-    accuracy_decimals: 0
-    device_class: power
-    state_class: measurement
+# Ready-made sensors for Deye SG0xLP3 three-phase hybrid inverters. For other
+# inverters, remove this and list your own registers (see README.md).
+packages:
+  deye: !include packages/deye_sg0xlp3.yaml
