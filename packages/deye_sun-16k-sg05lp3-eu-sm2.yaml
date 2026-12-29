@@ -1,0 +1,35 @@
+# Deye SUN-16K-SG05LP3-EU-SM2: 16 kW three-phase hybrid, low-voltage battery,
+# 2 MPPTs with 2 strings each (PV1/PV2 are the MPPTs, not single strings).
+# Needs a `solarman:` block in the main config; see example.yaml.
+#
+# The inverter uses the common Deye SG0xLP3 register map, so the bulk of the
+# sensors comes from the shared package. Power registers are read as signed
+# 16-bit values, which covers up to +/-32.7 kW.
+
+packages:
+  deye_sg0xlp3: !include deye_sg0xlp3.yaml
+
+sensor:
+  - platform: combination
+    type: sum
+    name: "PV Power"
+    sources:
+      - source: deye_pv1_power
+      - source: deye_pv2_power
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    state_class: measurement
+
+  # Should read 16000 W on this model; handy to confirm the right inverter.
+  - platform: solarman
+    name: "Inverter Rated Power"
+    register: 20
+    register_count: 2
+    word_order: low_first
+    function_code: 3
+    scale: 0.1
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    device_class: power
+    entity_category: diagnostic

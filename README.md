@@ -63,6 +63,13 @@ packages:
     refresh: 0s
 ```
 
+| Inverter | File |
+|---|---|
+| SUN-16K-SG05LP3-EU-SM2 | `packages/deye_sun-16k-sg05lp3-eu-sm2.yaml` |
+| Other SG0xLP3 three-phase models | `packages/deye_sg0xlp3.yaml` |
+
+Load only one of them; the 16K file already includes the shared one.
+
 ## Sensor options
 
 | Option | Default | Meaning |
