@@ -1,7 +1,6 @@
 #include "solarman.h"
 #include "esphome/core/log.h"
 #include "esphome/core/hal.h"
-#include "esphome/core/helpers.h"
 #include <cstring>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -30,6 +29,21 @@ static const uint16_t RESPONSE_HEADER_LEN = 11;
 static const uint16_t RESPONSE_PAYLOAD_FIXED_LEN = 14;  // frame_type+status+working+poweron+offset
 static const uint16_t RESPONSE_MODBUS_OFFSET = RESPONSE_HEADER_LEN + RESPONSE_PAYLOAD_FIXED_LEN;  // 25
 static const uint32_t IO_TIMEOUT_MS = 2000;
+
+// Formats a raw frame as "A5 10 00 ..." for the log. Local helper because
+// ESPHome's own hex formatting functions differ between releases.
+static std::string frame_to_hex(const uint8_t *data, size_t len) {
+  static const char DIGITS[] = "0123456789ABCDEF";
+  std::string out;
+  out.reserve(len * 3);
+  for (size_t i = 0; i < len; i++) {
+    if (i != 0)
+      out += ' ';
+    out += DIGITS[data[i] >> 4];
+    out += DIGITS[data[i] & 0x0F];
+  }
+  return out;
+}
 
 // Reads until exactly `len` bytes have been collected into `buf`, or
 // `timeout_ms` has elapsed since `start_ms` (millis() at the start of the
@@ -208,7 +222,7 @@ bool Solarman::read_register_(SolarmanSensor *sensor, uint32_t &out_value) {
   if (payload_len < RESPONSE_PAYLOAD_FIXED_LEN ||
       static_cast<size_t>(RESPONSE_HEADER_LEN) + payload_len + 2 > sizeof(response)) {
     ESP_LOGW(TAG, "Register 0x%04X: implausible response length %u, header: %s", sensor->get_register(), payload_len,
-             format_hex_pretty(response, RESPONSE_HEADER_LEN).c_str());
+             frame_to_hex(response, RESPONSE_HEADER_LEN).c_str());
     sock->close();
     return false;
   }
@@ -218,11 +232,11 @@ bool Solarman::read_register_(SolarmanSensor *sensor, uint32_t &out_value) {
   sock->close();
   got = RESPONSE_HEADER_LEN + rest_got;
   const uint16_t reg = sensor->get_register();
-  ESP_LOGV(TAG, "Register 0x%04X: response %s", reg, format_hex_pretty(response, got).c_str());
+  ESP_LOGV(TAG, "Register 0x%04X: response %s", reg, frame_to_hex(response, got).c_str());
 
   if (rest_got < rest_len) {
     ESP_LOGW(TAG, "Register 0x%04X: incomplete response (%u of %u bytes): %s", reg, (unsigned) got,
-             (unsigned) (RESPONSE_HEADER_LEN + rest_len), format_hex_pretty(response, got).c_str());
+             (unsigned) (RESPONSE_HEADER_LEN + rest_len), frame_to_hex(response, got).c_str());
     return false;
   }
 
@@ -230,7 +244,7 @@ bool Solarman::read_register_(SolarmanSensor *sensor, uint32_t &out_value) {
   // else (e.g. a heartbeat or an error frame) is not an answer to our request.
   if (response[3] != 0x10 || response[4] != 0x15) {
     ESP_LOGW(TAG, "Register 0x%04X: unexpected control code 0x%02X%02X: %s", reg, response[4], response[3],
-             format_hex_pretty(response, got).c_str());
+             frame_to_hex(response, got).c_str());
     return false;
   }
 
@@ -243,7 +257,7 @@ bool Solarman::read_register_(SolarmanSensor *sensor, uint32_t &out_value) {
     ESP_LOGW(TAG,
              "Register 0x%04X: logger returned no Modbus reply (%u bytes) - inverter did not answer; "
              "check modbus_address and logger serial. Frame: %s",
-             reg, modbus_len, format_hex_pretty(response, got).c_str());
+             reg, modbus_len, frame_to_hex(response, got).c_str());
     return false;
   }
 
@@ -254,20 +268,20 @@ bool Solarman::read_register_(SolarmanSensor *sensor, uint32_t &out_value) {
   }
   if (modbus[0] != this->modbus_address_ || function != sensor->get_function_code()) {
     ESP_LOGW(TAG, "Register 0x%04X: reply for addr %u fc %u, expected addr %u fc %u: %s", reg, modbus[0], function,
-             this->modbus_address_, sensor->get_function_code(), format_hex_pretty(response, got).c_str());
+             this->modbus_address_, sensor->get_function_code(), frame_to_hex(response, got).c_str());
     return false;
   }
   uint8_t byte_count = modbus[2];
   if (3u + byte_count + 2u > modbus_len) {
     ESP_LOGW(TAG, "Register 0x%04X: incomplete Modbus payload (byte_count=%u, have %u): %s", reg, byte_count,
-             modbus_len, format_hex_pretty(response, got).c_str());
+             modbus_len, frame_to_hex(response, got).c_str());
     return false;
   }
   uint16_t crc = modbus_crc16_(modbus, 3 + byte_count);
   uint16_t rx_crc = static_cast<uint16_t>(modbus[3 + byte_count]) |
                     (static_cast<uint16_t>(modbus[4 + byte_count]) << 8);
   if (crc != rx_crc) {
-    ESP_LOGW(TAG, "Register 0x%04X: Modbus CRC mismatch: %s", reg, format_hex_pretty(response, got).c_str());
+    ESP_LOGW(TAG, "Register 0x%04X: Modbus CRC mismatch: %s", reg, frame_to_hex(response, got).c_str());
     return false;
   }
 
