@@ -251,13 +251,22 @@ bool Solarman::read_register_(SolarmanSensor *sensor, uint32_t &out_value) {
   uint16_t modbus_len = payload_len - RESPONSE_PAYLOAD_FIXED_LEN;
   const uint8_t *modbus = &response[RESPONSE_MODBUS_OFFSET];
   // Smallest valid Modbus RTU reply is 5 bytes (addr, function, count/exception, crc x2).
-  // Loggers send a frame with less than that when the inverter did not answer
-  // on RS485 (wrong modbus_address, inverter asleep, wiring, wrong serial).
+  // Anything shorter is the logger itself refusing the request, with a status
+  // code in place of the Modbus frame. The header of its reply carries the
+  // logger's real serial, so a wrong configured serial (typically the
+  // inverter's instead of the logger's; seen as code 0x06) can be named.
   if (modbus_len < 5) {
-    ESP_LOGW(TAG,
-             "Register 0x%04X: logger returned no Modbus reply (%u bytes) - inverter did not answer; "
-             "check modbus_address and logger serial. Frame: %s",
-             reg, modbus_len, frame_to_hex(response, got).c_str());
+    uint32_t logger_serial = static_cast<uint32_t>(response[7]) | (static_cast<uint32_t>(response[8]) << 8) |
+                             (static_cast<uint32_t>(response[9]) << 16) | (static_cast<uint32_t>(response[10]) << 24);
+    if (logger_serial != this->serial_number_) {
+      ESP_LOGW(TAG,
+               "Register 0x%04X: wrong logger serial number: configured %u, but the logger reports %u. "
+               "Use the logger's serial, not the inverter's",
+               reg, (unsigned) this->serial_number_, (unsigned) logger_serial);
+    } else {
+      ESP_LOGW(TAG, "Register 0x%04X: logger returned error code 0x%02X instead of data: %s", reg,
+               modbus_len > 0 ? modbus[0] : 0, frame_to_hex(response, got).c_str());
+    }
     return false;
   }
 
