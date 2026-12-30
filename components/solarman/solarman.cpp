@@ -2,10 +2,10 @@
 #include "esphome/core/log.h"
 #include "esphome/core/hal.h"
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <arpa/inet.h>
 #include <netinet/in.h>
-#include <sys/time.h>
 
 // Solarman "V5" frame format (reverse engineered, see
 // https://pysolarmanv5.readthedocs.io/en/stable/solarmanv5_protocol.html):
@@ -29,7 +29,8 @@ static const char *const TAG = "solarman";
 static const uint16_t RESPONSE_HEADER_LEN = 11;
 static const uint16_t RESPONSE_PAYLOAD_FIXED_LEN = 14;  // frame_type+status+working+poweron+offset
 static const uint16_t RESPONSE_MODBUS_OFFSET = RESPONSE_HEADER_LEN + RESPONSE_PAYLOAD_FIXED_LEN;  // 25
-static const uint32_t IO_TIMEOUT_MS = 2000;
+static const uint32_t CONNECT_TIMEOUT_MS = 3000;
+static const uint32_t REPLY_TIMEOUT_MS = 5000;
 static const uint16_t MAX_BLOCK_REGISTERS = 60;
 static const uint32_t BLOCK_PAUSE_MS = 100;  // give the logger a breather between requests
 
@@ -48,40 +49,10 @@ static std::string frame_to_hex(const uint8_t *data, size_t len) {
   return out;
 }
 
-// Reads until exactly `len` bytes have been collected into `buf`, or
-// `timeout_ms` has elapsed since `start_ms` (millis() at the start of the
-// whole read_register_ call, shared across both header and body reads so
-// one slow logger can't stack up multiple full timeouts). Uses subtraction
-// for the elapsed check so it stays correct across millis() overflow.
-// Returns the number of bytes actually collected (may be < len on timeout /
-// short response / connection close).
-static size_t read_until(socket::Socket *sock, uint8_t *buf, size_t len, uint32_t start_ms, uint32_t timeout_ms) {
-  size_t got = 0;
-  while (got < len) {
-    const uint32_t elapsed = millis() - start_ms;
-    if (elapsed >= timeout_ms)
-      break;
-    // Never block past the overall deadline, however many frames came before.
-    const uint32_t left = timeout_ms - elapsed;
-    struct timeval tv {};
-    tv.tv_sec = left / 1000;
-    tv.tv_usec = (left % 1000) * 1000;
-    sock->setsockopt(SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    ssize_t r = sock->read(buf + got, len - got);
-    if (r > 0) {
-      got += static_cast<size_t>(r);
-    } else {
-      // r == 0: connection closed by peer. r < 0: real error, or the
-      // SO_RCVTIMEO timeout expired (EAGAIN/EWOULDBLOCK). Either way, stop.
-      break;
-    }
-  }
-  return got;
-}
-
 void Solarman::setup() {
   ESP_LOGCONFIG(TAG, "Setting up Solarman logger connection to %s:%u", this->ip_address_.c_str(), this->port_);
   this->build_blocks_();
+  this->disable_loop();  // only needed while a request is running
 }
 
 void Solarman::build_blocks_() {
@@ -206,107 +177,196 @@ uint16_t Solarman::build_request_(uint8_t *buf, uint8_t slave, uint8_t function,
   return idx;
 }
 
-ReadResult Solarman::read_block_(const RegisterBlock &block, uint16_t *out) {
-  const uint16_t reg = block.start;
-  // Uses ESPHome's portable socket wrapper (esphome/components/socket) instead
-  // of Arduino's WiFiClient, so this works under both `framework: arduino` and
-  // `framework: esp-idf`.
-  auto sock = socket::socket(AF_INET, SOCK_STREAM, 0);
-  if (!sock) {
-    ESP_LOGW(TAG, "Could not create socket");
-    return ReadResult::UNREACHABLE;
+void Solarman::update() {
+  if (this->ip_address_.empty() || this->serial_number_ == 0) {
+    // Not configured yet (e.g. first boot before the user has set IP/serial
+    // via the web UI) -- skip polling instead of spamming failed connects.
+    return;
   }
+  if (this->polling_ || this->blocks_.empty()) {
+    return;  // previous round still running
+  }
+  this->polling_ = true;
+  this->next_block_ = 0;
+  this->start_block_();
+}
 
-  struct timeval tv {};
-  tv.tv_sec = IO_TIMEOUT_MS / 1000;
-  tv.tv_usec = (IO_TIMEOUT_MS % 1000) * 1000;
-  sock->setsockopt(SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-  sock->setsockopt(SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+// Reading a block never blocks: start_block_() begins connecting, loop() then
+// advances through connecting, sending and receiving whenever there is
+// something to do, and finish_block_() moves on to the next block.
+void Solarman::start_block_() {
+  this->state_start_ = millis();
+  this->socket_ = socket::socket_loop_monitored(AF_INET, SOCK_STREAM, 0);
+  if (!this->socket_ || this->socket_->setblocking(false) != 0) {
+    ESP_LOGW(TAG, "Could not create socket");
+    this->finish_block_(ReadResult::UNREACHABLE);
+    return;
+  }
 
   struct sockaddr_in addr {};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(this->port_);
   addr.sin_addr.s_addr = inet_addr(this->ip_address_.c_str());
-
-  if (sock->connect(reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
-    ESP_LOGW(TAG, "Could not connect to logger at %s:%u", this->ip_address_.c_str(), this->port_);
-    return ReadResult::UNREACHABLE;
+  if (this->socket_->connect(reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0 && errno != EINPROGRESS) {
+    ESP_LOGW(TAG, "Could not connect to logger at %s:%u (error %d)", this->ip_address_.c_str(), this->port_, errno);
+    this->finish_block_(ReadResult::UNREACHABLE);
+    return;
   }
+  this->state_ = State::CONNECTING;
+  this->enable_loop();
+}
 
+void Solarman::loop() {
+  switch (this->state_) {
+    case State::IDLE:
+      this->disable_loop();
+      break;
+    case State::CONNECTING:
+      this->check_connected_();
+      break;
+    case State::RECEIVING:
+      this->receive_();
+      break;
+  }
+}
+
+void Solarman::check_connected_() {
+  int err = 0;
+  switch (socket::poll_connect(*this->socket_, err)) {
+    case socket::ConnectPollResult::CONNECT_POLL_RESULT_CONNECTED:
+      this->send_request_();
+      return;
+    case socket::ConnectPollResult::CONNECT_POLL_RESULT_ERROR:
+      ESP_LOGW(TAG, "Could not connect to logger at %s:%u (error %d)", this->ip_address_.c_str(), this->port_, err);
+      this->finish_block_(ReadResult::UNREACHABLE);
+      return;
+    case socket::ConnectPollResult::CONNECT_POLL_RESULT_PENDING:
+      break;
+  }
+  if (millis() - this->state_start_ >= CONNECT_TIMEOUT_MS) {
+    ESP_LOGW(TAG, "Could not connect to logger at %s:%u (timeout)", this->ip_address_.c_str(), this->port_);
+    this->finish_block_(ReadResult::UNREACHABLE);
+  }
+}
+
+void Solarman::send_request_() {
+  const RegisterBlock &block = this->blocks_[this->next_block_];
   // The logger echoes the low byte of our sequence number in its reply.
-  const uint8_t sequence = static_cast<uint8_t>(this->seq_ & 0xFF);
+  this->sequence_ = static_cast<uint8_t>(this->seq_ & 0xFF);
   uint8_t request[32];
-  uint16_t req_len = this->build_request_(request, this->modbus_address_, block.function_code,
-                                           reg, block.count);
-  if (sock->write(request, req_len) != req_len) {
-    ESP_LOGW(TAG, "Register 0x%04X: short write to logger", reg);
-    sock->close();
-    return ReadResult::UNREACHABLE;
+  const uint16_t req_len =
+      this->build_request_(request, this->modbus_address_, block.function_code, block.start, block.count);
+  // The send buffer of a fresh connection always has room for these few bytes.
+  if (this->socket_->write(request, req_len) != req_len) {
+    ESP_LOGW(TAG, "Register 0x%04X: could not send request to logger", block.start);
+    this->finish_block_(ReadResult::UNREACHABLE);
+    return;
   }
+  this->rx_len_ = 0;
+  this->skip_bytes_ = 0;
+  this->skipped_frames_ = 0;
+  this->state_start_ = millis();
+  this->state_ = State::RECEIVING;
+}
 
-  // Some loggers send every reply to every connected client, so frames that
-  // answer somebody else's request (Home Assistant, another ESP, ...) can
-  // arrive before ours. Read frame by frame and skip those until ours arrives
-  // or the time is up. The header declares the exact payload length, so there
-  // is no need to guess where a frame ends.
-  uint8_t response[200];
-  const uint32_t start_ms = millis();
-  uint16_t payload_len = 0;
-  size_t got = 0;
-  unsigned skipped = 0;
+// Takes whatever has arrived so far, without waiting for more.
+//
+// Some loggers send every reply to every connected client, so frames that
+// answer somebody else's request (Home Assistant, another ESP, ...) can arrive
+// before ours. Those are skipped. The header declares the exact payload
+// length, so there is no need to guess where a frame ends.
+void Solarman::receive_() {
+  const uint16_t reg = this->blocks_[this->next_block_].start;
+  uint8_t *rx = this->rx_buffer_;
   while (true) {
-    got = read_until(sock.get(), response, RESPONSE_HEADER_LEN, start_ms, IO_TIMEOUT_MS);
-    if (got < RESPONSE_HEADER_LEN) {
-      ESP_LOGW(TAG, "Register 0x%04X: no reply from logger (%u bytes, %u replies to other clients skipped)", reg,
-               (unsigned) got, skipped);
-      sock->close();
-      return ReadResult::UNREACHABLE;
+    const bool skipping = this->skip_bytes_ > 0;
+    const size_t wanted = skipping ? std::min(this->skip_bytes_, sizeof(this->rx_buffer_))
+                                   : (this->rx_len_ < RESPONSE_HEADER_LEN
+                                          ? static_cast<size_t>(RESPONSE_HEADER_LEN)
+                                          : static_cast<size_t>(RESPONSE_HEADER_LEN) + this->payload_len_ + 2) -
+                                         this->rx_len_;
+    const ssize_t r = this->socket_->read(skipping ? rx : rx + this->rx_len_, wanted);
+    if (r == 0) {
+      ESP_LOGW(TAG, "Register 0x%04X: logger closed the connection", reg);
+      this->finish_block_(ReadResult::UNREACHABLE);
+      return;
     }
-    if (response[0] != 0xA5) {
-      ESP_LOGW(TAG, "Register 0x%04X: bad start byte 0x%02X", reg, response[0]);
-      sock->close();
-      return ReadResult::UNREACHABLE;
-    }
-
-    payload_len = static_cast<uint16_t>(response[1]) | (static_cast<uint16_t>(response[2]) << 8);
-    size_t rest_len = static_cast<size_t>(payload_len) + 2;  // payload + 2-byte trailer (checksum, end)
-
-    // A data response has control code 0x1510 (LE bytes 0x10, 0x15).
-    const bool ours = response[3] == 0x10 && response[4] == 0x15 && response[5] == sequence;
-    if (!ours) {
-      ESP_LOGV(TAG, "Register 0x%04X: skipping frame for another client: %s", reg,
-               frame_to_hex(response, RESPONSE_HEADER_LEN).c_str());
-      skipped++;
-      bool complete = true;
-      while (rest_len > 0 && complete) {
-        const size_t chunk = std::min(rest_len, sizeof(response));
-        complete = read_until(sock.get(), response, chunk, start_ms, IO_TIMEOUT_MS) == chunk;
-        rest_len -= chunk;
+    if (r < 0) {
+      if (errno != EAGAIN && errno != EWOULDBLOCK) {
+        ESP_LOGW(TAG, "Register 0x%04X: connection to logger failed (error %d)", reg, errno);
+        this->finish_block_(ReadResult::UNREACHABLE);
+        return;
       }
-      continue;  // if it was cut short, the next header read reports it
+      break;  // nothing more for now
+    }
+    if (skipping) {
+      this->skip_bytes_ -= r;
+      continue;
+    }
+    this->rx_len_ += r;
+    if (static_cast<size_t>(r) < wanted)
+      continue;
+
+    if (this->rx_len_ > RESPONSE_HEADER_LEN) {  // header and payload complete
+      ESP_LOGV(TAG, "Register 0x%04X: response %s", reg, frame_to_hex(rx, this->rx_len_).c_str());
+      this->finish_block_(this->handle_response_());
+      return;
     }
 
-    if (payload_len < RESPONSE_PAYLOAD_FIXED_LEN || RESPONSE_HEADER_LEN + rest_len > sizeof(response)) {
-      ESP_LOGW(TAG, "Register 0x%04X: implausible response length %u, header: %s", reg, payload_len,
-               frame_to_hex(response, RESPONSE_HEADER_LEN).c_str());
-      sock->close();
-      return ReadResult::UNREACHABLE;
+    // Header complete
+    if (rx[0] != 0xA5) {
+      ESP_LOGW(TAG, "Register 0x%04X: bad start byte 0x%02X", reg, rx[0]);
+      this->finish_block_(ReadResult::UNREACHABLE);
+      return;
     }
-
-    const size_t rest_got = read_until(sock.get(), response + RESPONSE_HEADER_LEN, rest_len, start_ms, IO_TIMEOUT_MS);
-    got = RESPONSE_HEADER_LEN + rest_got;
-    if (rest_got < rest_len) {
-      ESP_LOGW(TAG, "Register 0x%04X: incomplete response (%u of %u bytes): %s", reg, (unsigned) got,
-               (unsigned) (RESPONSE_HEADER_LEN + rest_len), frame_to_hex(response, got).c_str());
-      sock->close();
-      return ReadResult::UNREACHABLE;
+    this->payload_len_ = static_cast<uint16_t>(rx[1]) | (static_cast<uint16_t>(rx[2]) << 8);
+    // A data response has control code 0x1510 (LE bytes 0x10, 0x15).
+    if (rx[3] != 0x10 || rx[4] != 0x15 || rx[5] != this->sequence_) {
+      ESP_LOGV(TAG, "Register 0x%04X: skipping frame for another client: %s", reg,
+               frame_to_hex(rx, RESPONSE_HEADER_LEN).c_str());
+      this->skip_bytes_ = static_cast<size_t>(this->payload_len_) + 2;  // payload + checksum + end
+      this->rx_len_ = 0;
+      this->skipped_frames_++;
+      continue;
     }
-    break;
+    if (this->payload_len_ < RESPONSE_PAYLOAD_FIXED_LEN ||
+        static_cast<size_t>(RESPONSE_HEADER_LEN) + this->payload_len_ + 2 > sizeof(this->rx_buffer_)) {
+      ESP_LOGW(TAG, "Register 0x%04X: implausible response length %u, header: %s", reg, this->payload_len_,
+               frame_to_hex(rx, RESPONSE_HEADER_LEN).c_str());
+      this->finish_block_(ReadResult::UNREACHABLE);
+      return;
+    }
   }
-  sock->close();
-  ESP_LOGV(TAG, "Register 0x%04X: response %s", reg, frame_to_hex(response, got).c_str());
 
-  uint16_t modbus_len = payload_len - RESPONSE_PAYLOAD_FIXED_LEN;
+  if (millis() - this->state_start_ >= REPLY_TIMEOUT_MS) {
+    ESP_LOGW(TAG, "Register 0x%04X: no reply from logger (%u bytes, %u replies to other clients skipped)", reg,
+             (unsigned) this->rx_len_, (unsigned) this->skipped_frames_);
+    this->finish_block_(ReadResult::UNREACHABLE);
+  }
+}
+
+void Solarman::finish_block_(ReadResult result) {
+  if (this->socket_) {
+    this->socket_->close();
+    this->socket_.reset();
+  }
+  this->state_ = State::IDLE;
+  this->next_block_++;
+  if (result == ReadResult::UNREACHABLE || this->next_block_ >= this->blocks_.size()) {
+    this->polling_ = false;
+    return;
+  }
+  this->set_timeout("next_block", BLOCK_PAUSE_MS, [this]() { this->start_block_(); });
+}
+
+// Checks the complete frame in rx_buffer_ and publishes its values.
+ReadResult Solarman::handle_response_() {
+  const RegisterBlock &block = this->blocks_[this->next_block_];
+  const uint16_t reg = block.start;
+  const uint8_t *response = this->rx_buffer_;
+  const size_t got = this->rx_len_;
+
+  uint16_t modbus_len = this->payload_len_ - RESPONSE_PAYLOAD_FIXED_LEN;
   const uint8_t *modbus = &response[RESPONSE_MODBUS_OFFSET];
   // Smallest valid Modbus RTU reply is 5 bytes (addr, function, count/exception, crc x2).
   // Anything shorter is the logger itself refusing the request, with a status
@@ -353,43 +413,15 @@ ReadResult Solarman::read_block_(const RegisterBlock &block, uint16_t *out) {
     return ReadResult::FAILED;
   }
 
+  uint16_t values[MAX_BLOCK_REGISTERS];
   for (uint16_t i = 0; i < block.count; i++) {
-    out[i] = static_cast<uint16_t>((modbus[3 + 2 * i] << 8) | modbus[4 + 2 * i]);
+    values[i] = static_cast<uint16_t>((modbus[3 + 2 * i] << 8) | modbus[4 + 2 * i]);
+  }
+  for (size_t i = 0; i < block.sensor_count; i++) {
+    auto *sensor = this->sensors_[block.first_sensor + i];
+    sensor->publish_registers(&values[sensor->get_register() - block.start]);
   }
   return ReadResult::OK;
-}
-
-void Solarman::update() {
-  if (this->ip_address_.empty() || this->serial_number_ == 0) {
-    // Not configured yet (e.g. first boot before the user has set IP/serial
-    // via the web UI) -- skip polling instead of spamming failed connects.
-    return;
-  }
-  if (this->polling_ || this->blocks_.empty()) {
-    return;  // previous round still running
-  }
-  this->polling_ = true;
-  this->next_block_ = 0;
-  this->read_next_block_();
-}
-
-// Reads one block, then returns to the main loop before the next one so that
-// WiFi, the web server etc. get their turn in between.
-void Solarman::read_next_block_() {
-  const RegisterBlock &block = this->blocks_[this->next_block_++];
-  uint16_t values[MAX_BLOCK_REGISTERS];
-  const ReadResult result = this->read_block_(block, values);
-  if (result == ReadResult::OK) {
-    for (size_t i = 0; i < block.sensor_count; i++) {
-      auto *sensor = this->sensors_[block.first_sensor + i];
-      sensor->publish_registers(&values[sensor->get_register() - block.start]);
-    }
-  }
-  if (result == ReadResult::UNREACHABLE || this->next_block_ >= this->blocks_.size()) {
-    this->polling_ = false;
-    return;
-  }
-  this->set_timeout("next_block", BLOCK_PAUSE_MS, [this]() { this->read_next_block_(); });
 }
 
 }  // namespace solarman

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <vector>
 #include <string>
 #include <cstdlib>
@@ -100,14 +101,20 @@ class Solarman : public PollingComponent {
 
   void setup() override;
   void update() override;
+  void loop() override;
   void dump_config() override;
   float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
 
  protected:
+  enum class State : uint8_t { IDLE, CONNECTING, RECEIVING };
+
   void build_blocks_();
-  void read_next_block_();
-  // Reads block.count registers into out.
-  ReadResult read_block_(const RegisterBlock &block, uint16_t *out);
+  void start_block_();
+  void check_connected_();
+  void send_request_();
+  void receive_();
+  ReadResult handle_response_();
+  void finish_block_(ReadResult result);
   uint16_t build_request_(uint8_t *buf, uint8_t slave, uint8_t function, uint16_t reg, uint16_t count);
   static uint16_t modbus_crc16_(const uint8_t *data, uint16_t len);
   static uint8_t v5_checksum_(const uint8_t *data, uint16_t len);
@@ -122,6 +129,17 @@ class Solarman : public PollingComponent {
   std::vector<RegisterBlock> blocks_;
   size_t next_block_{0};
   bool polling_{false};
+
+  // The request currently running
+  State state_{State::IDLE};
+  std::unique_ptr<socket::Socket> socket_;
+  uint32_t state_start_{0};
+  uint8_t sequence_{0};
+  uint8_t rx_buffer_[200];
+  size_t rx_len_{0};
+  uint16_t payload_len_{0};
+  size_t skip_bytes_{0};
+  uint16_t skipped_frames_{0};
 };
 
 // Fixed-size, trivially-copyable storage for the IP string flash preference.

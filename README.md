@@ -89,6 +89,9 @@ are always read at the same moment.
 Other programs may read the same logger at the same time. Some loggers send
 every reply to all connected clients; replies meant for others are skipped.
 
+Reading does not block the ESP while it waits for the logger. Needs a current
+ESPHome release (tested with 2026.12.3).
+
 ## Protocol notes
 
 Frame format reverse-engineered / documented at
