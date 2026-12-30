@@ -119,9 +119,9 @@ uint8_t Solarman::v5_checksum_(const uint8_t *data, uint16_t len) {
   return static_cast<uint8_t>(sum & 0xFF);
 }
 
-// Builds a full Solarman V5 request frame (header + payload + trailer) into
-// `buf` (caller must provide at least 32 bytes) and returns its length.
-uint16_t Solarman::build_request_(uint8_t *buf, uint8_t slave, uint8_t function, uint16_t reg, uint16_t count) {
+// Builds a full Solarman V5 request frame (header + payload + trailer).
+void Solarman::build_request_(uint8_t (&buf)[REQUEST_LEN], uint8_t slave, uint8_t function, uint16_t reg,
+                              uint16_t count) {
   // Modbus RTU request frame: addr, function, reg_hi, reg_lo, count_hi, count_lo, crc_lo, crc_hi
   uint8_t modbus[8];
   modbus[0] = slave;
@@ -133,9 +133,9 @@ uint16_t Solarman::build_request_(uint8_t *buf, uint8_t slave, uint8_t function,
   uint16_t crc = modbus_crc16_(modbus, 6);
   modbus[6] = static_cast<uint8_t>(crc & 0xFF);  // Modbus CRC is transmitted low byte first
   modbus[7] = static_cast<uint8_t>(crc >> 8);
-  const uint8_t modbus_len = sizeof(modbus);
+  constexpr uint8_t modbus_len = sizeof(modbus);
 
-  const uint16_t payload_len = 15 + modbus_len;  // fixed request payload fields + Modbus frame
+  constexpr uint16_t payload_len = 15 + modbus_len;  // fixed request payload fields + Modbus frame
   uint16_t idx = 0;
 
   buf[idx++] = 0xA5;                                  // Start
@@ -173,8 +173,8 @@ uint16_t Solarman::build_request_(uint8_t *buf, uint8_t slave, uint8_t function,
   buf[idx++] = checksum;
   buf[idx++] = 0x15;  // End
 
+  static_assert(11 + payload_len + 2 == REQUEST_LEN, "request buffer does not match the frame");
   this->seq_++;
-  return idx;
 }
 
 void Solarman::update() {
@@ -253,11 +253,10 @@ void Solarman::send_request_() {
   const RegisterBlock &block = this->blocks_[this->next_block_];
   // The logger echoes the low byte of our sequence number in its reply.
   this->sequence_ = static_cast<uint8_t>(this->seq_ & 0xFF);
-  uint8_t request[32];
-  const uint16_t req_len =
-      this->build_request_(request, this->modbus_address_, block.function_code, block.start, block.count);
+  uint8_t request[REQUEST_LEN];
+  this->build_request_(request, this->modbus_address_, block.function_code, block.start, block.count);
   // The send buffer of a fresh connection always has room for these few bytes.
-  if (this->socket_->write(request, req_len) != req_len) {
+  if (this->socket_->write(request, REQUEST_LEN) != static_cast<ssize_t>(REQUEST_LEN)) {
     ESP_LOGW(TAG, "Register 0x%04X: could not send request to logger", block.start);
     this->finish_block_(ReadResult::UNREACHABLE);
     return;

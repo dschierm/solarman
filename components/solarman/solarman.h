@@ -115,7 +115,10 @@ class Solarman : public PollingComponent {
   void receive_();
   ReadResult handle_response_();
   void finish_block_(ReadResult result);
-  uint16_t build_request_(uint8_t *buf, uint8_t slave, uint8_t function, uint16_t reg, uint16_t count);
+  // Header (11) + fixed payload fields (15) + Modbus RTU frame (8) + trailer (2)
+  static constexpr size_t REQUEST_LEN = 11 + 15 + 8 + 2;
+  // Fills the whole buffer; taking it by reference makes the compiler check its size.
+  void build_request_(uint8_t (&buf)[REQUEST_LEN], uint8_t slave, uint8_t function, uint16_t reg, uint16_t count);
   static uint16_t modbus_crc16_(const uint8_t *data, uint16_t len);
   static uint8_t v5_checksum_(const uint8_t *data, uint16_t len);
 
