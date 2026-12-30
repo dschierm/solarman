@@ -30,9 +30,6 @@ static const uint16_t RESPONSE_HEADER_LEN = 11;
 static const uint16_t RESPONSE_PAYLOAD_FIXED_LEN = 14;  // frame_type+status+working+poweron+offset
 static const uint16_t RESPONSE_MODBUS_OFFSET = RESPONSE_HEADER_LEN + RESPONSE_PAYLOAD_FIXED_LEN;  // 25
 static const uint32_t IO_TIMEOUT_MS = 2000;
-// Registers this close together are fetched in one request; the unused ones in
-// between are simply ignored.
-static const uint16_t MAX_REGISTER_GAP = 16;
 static const uint16_t MAX_BLOCK_REGISTERS = 60;
 static const uint32_t BLOCK_PAUSE_MS = 100;  // give the logger a breather between requests
 
@@ -60,7 +57,16 @@ static std::string frame_to_hex(const uint8_t *data, size_t len) {
 // short response / connection close).
 static size_t read_until(socket::Socket *sock, uint8_t *buf, size_t len, uint32_t start_ms, uint32_t timeout_ms) {
   size_t got = 0;
-  while (got < len && (millis() - start_ms) < timeout_ms) {
+  while (got < len) {
+    const uint32_t elapsed = millis() - start_ms;
+    if (elapsed >= timeout_ms)
+      break;
+    // Never block past the overall deadline, however many frames came before.
+    const uint32_t left = timeout_ms - elapsed;
+    struct timeval tv {};
+    tv.tv_sec = left / 1000;
+    tv.tv_usec = (left % 1000) * 1000;
+    sock->setsockopt(SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     ssize_t r = sock->read(buf + got, len - got);
     if (r > 0) {
       got += static_cast<size_t>(r);
@@ -94,7 +100,7 @@ void Solarman::build_blocks_() {
       auto &block = this->blocks_.back();
       const uint32_t block_end = static_cast<uint32_t>(block.start) + block.count;
       const uint32_t new_end = std::max(block_end, end);
-      if (block.function_code == sensor->get_function_code() && start <= block_end + MAX_REGISTER_GAP &&
+      if (block.function_code == sensor->get_function_code() && start <= block_end + this->max_register_gap_ &&
           new_end - block.start <= MAX_BLOCK_REGISTERS) {
         block.count = static_cast<uint16_t>(new_end - block.start);
         block.sensor_count++;
@@ -227,6 +233,8 @@ ReadResult Solarman::read_block_(const RegisterBlock &block, uint16_t *out) {
     return ReadResult::UNREACHABLE;
   }
 
+  // The logger echoes the low byte of our sequence number in its reply.
+  const uint8_t sequence = static_cast<uint8_t>(this->seq_ & 0xFF);
   uint8_t request[32];
   uint16_t req_len = this->build_request_(request, this->modbus_address_, block.function_code,
                                            reg, block.count);
@@ -236,55 +244,67 @@ ReadResult Solarman::read_block_(const RegisterBlock &block, uint16_t *out) {
     return ReadResult::UNREACHABLE;
   }
 
-  // Don't guess the total response size: the V5 header itself declares the
-  // exact payload length, so read the 11-byte header first, then read
-  // exactly as many more bytes as it says to expect. This avoids blocking
-  // for the full I/O timeout on loggers whose actual frame is shorter (or
-  // longer, e.g. the known "double CRC" quirk on some Deye units) than a
-  // fixed guess would assume.
+  // Some loggers send every reply to every connected client, so frames that
+  // answer somebody else's request (Home Assistant, another ESP, ...) can
+  // arrive before ours. Read frame by frame and skip those until ours arrives
+  // or the time is up. The header declares the exact payload length, so there
+  // is no need to guess where a frame ends.
   uint8_t response[200];
-  uint32_t start_ms = millis();
+  const uint32_t start_ms = millis();
+  uint16_t payload_len = 0;
+  size_t got = 0;
+  unsigned skipped = 0;
+  while (true) {
+    got = read_until(sock.get(), response, RESPONSE_HEADER_LEN, start_ms, IO_TIMEOUT_MS);
+    if (got < RESPONSE_HEADER_LEN) {
+      ESP_LOGW(TAG, "Register 0x%04X: no reply from logger (%u bytes, %u replies to other clients skipped)", reg,
+               (unsigned) got, skipped);
+      sock->close();
+      return ReadResult::UNREACHABLE;
+    }
+    if (response[0] != 0xA5) {
+      ESP_LOGW(TAG, "Register 0x%04X: bad start byte 0x%02X", reg, response[0]);
+      sock->close();
+      return ReadResult::UNREACHABLE;
+    }
 
-  size_t got = read_until(sock.get(), response, RESPONSE_HEADER_LEN, start_ms, IO_TIMEOUT_MS);
-  if (got < RESPONSE_HEADER_LEN) {
-    ESP_LOGW(TAG, "Register 0x%04X: no/short response header (%u bytes)", reg, (unsigned) got);
-    sock->close();
-    return ReadResult::UNREACHABLE;
-  }
-  if (response[0] != 0xA5) {
-    ESP_LOGW(TAG, "Register 0x%04X: bad start byte 0x%02X", reg, response[0]);
-    sock->close();
-    return ReadResult::UNREACHABLE;
-  }
+    payload_len = static_cast<uint16_t>(response[1]) | (static_cast<uint16_t>(response[2]) << 8);
+    size_t rest_len = static_cast<size_t>(payload_len) + 2;  // payload + 2-byte trailer (checksum, end)
 
-  uint16_t payload_len = static_cast<uint16_t>(response[1]) | (static_cast<uint16_t>(response[2]) << 8);
-  if (payload_len < RESPONSE_PAYLOAD_FIXED_LEN ||
-      static_cast<size_t>(RESPONSE_HEADER_LEN) + payload_len + 2 > sizeof(response)) {
-    ESP_LOGW(TAG, "Register 0x%04X: implausible response length %u, header: %s", reg, payload_len,
-             frame_to_hex(response, RESPONSE_HEADER_LEN).c_str());
-    sock->close();
-    return ReadResult::UNREACHABLE;
-  }
+    // A data response has control code 0x1510 (LE bytes 0x10, 0x15).
+    const bool ours = response[3] == 0x10 && response[4] == 0x15 && response[5] == sequence;
+    if (!ours) {
+      ESP_LOGV(TAG, "Register 0x%04X: skipping frame for another client: %s", reg,
+               frame_to_hex(response, RESPONSE_HEADER_LEN).c_str());
+      skipped++;
+      bool complete = true;
+      while (rest_len > 0 && complete) {
+        const size_t chunk = std::min(rest_len, sizeof(response));
+        complete = read_until(sock.get(), response, chunk, start_ms, IO_TIMEOUT_MS) == chunk;
+        rest_len -= chunk;
+      }
+      continue;  // if it was cut short, the next header read reports it
+    }
 
-  size_t rest_len = payload_len + 2;  // payload + 2-byte trailer (checksum, end)
-  size_t rest_got = read_until(sock.get(), response + RESPONSE_HEADER_LEN, rest_len, start_ms, IO_TIMEOUT_MS);
+    if (payload_len < RESPONSE_PAYLOAD_FIXED_LEN || RESPONSE_HEADER_LEN + rest_len > sizeof(response)) {
+      ESP_LOGW(TAG, "Register 0x%04X: implausible response length %u, header: %s", reg, payload_len,
+               frame_to_hex(response, RESPONSE_HEADER_LEN).c_str());
+      sock->close();
+      return ReadResult::UNREACHABLE;
+    }
+
+    const size_t rest_got = read_until(sock.get(), response + RESPONSE_HEADER_LEN, rest_len, start_ms, IO_TIMEOUT_MS);
+    got = RESPONSE_HEADER_LEN + rest_got;
+    if (rest_got < rest_len) {
+      ESP_LOGW(TAG, "Register 0x%04X: incomplete response (%u of %u bytes): %s", reg, (unsigned) got,
+               (unsigned) (RESPONSE_HEADER_LEN + rest_len), frame_to_hex(response, got).c_str());
+      sock->close();
+      return ReadResult::UNREACHABLE;
+    }
+    break;
+  }
   sock->close();
-  got = RESPONSE_HEADER_LEN + rest_got;
   ESP_LOGV(TAG, "Register 0x%04X: response %s", reg, frame_to_hex(response, got).c_str());
-
-  if (rest_got < rest_len) {
-    ESP_LOGW(TAG, "Register 0x%04X: incomplete response (%u of %u bytes): %s", reg, (unsigned) got,
-             (unsigned) (RESPONSE_HEADER_LEN + rest_len), frame_to_hex(response, got).c_str());
-    return ReadResult::UNREACHABLE;
-  }
-
-  // Control code of a data response is 0x1510 (LE bytes 0x10, 0x15). Anything
-  // else (e.g. a heartbeat or an error frame) is not an answer to our request.
-  if (response[3] != 0x10 || response[4] != 0x15) {
-    ESP_LOGW(TAG, "Register 0x%04X: unexpected control code 0x%02X%02X: %s", reg, response[4], response[3],
-             frame_to_hex(response, got).c_str());
-    return ReadResult::FAILED;
-  }
 
   uint16_t modbus_len = payload_len - RESPONSE_PAYLOAD_FIXED_LEN;
   const uint8_t *modbus = &response[RESPONSE_MODBUS_OFFSET];

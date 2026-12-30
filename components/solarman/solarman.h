@@ -92,6 +92,7 @@ class Solarman : public PollingComponent {
   void set_port(uint16_t port) { this->port_ = port; }
   void set_serial_number(uint32_t serial) { this->serial_number_ = serial; }
   void set_modbus_address(uint8_t addr) { this->modbus_address_ = addr; }
+  void set_max_register_gap(uint8_t gap) { this->max_register_gap_ = gap; }
   void register_sensor(SolarmanSensor *sensor) { this->sensors_.push_back(sensor); }
 
   const std::string &get_ip_address() const { return this->ip_address_; }
@@ -115,6 +116,7 @@ class Solarman : public PollingComponent {
   uint16_t port_{8899};
   uint32_t serial_number_{0};
   uint8_t modbus_address_{1};
+  uint8_t max_register_gap_{16};
   uint16_t seq_{0x0001};
   std::vector<SolarmanSensor *> sensors_;
   std::vector<RegisterBlock> blocks_;

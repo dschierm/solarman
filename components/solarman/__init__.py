@@ -21,6 +21,7 @@ Solarman = solarman_ns.class_("Solarman", cg.PollingComponent)
 
 CONF_SERIAL_NUMBER = "serial_number"
 CONF_MODBUS_ADDRESS = "modbus_address"
+CONF_MAX_REGISTER_GAP = "max_register_gap"
 # Shared with sensor.py / text.py / number.py platforms hanging off this hub
 CONF_SOLARMAN_ID = "solarman_id"
 
@@ -35,6 +36,9 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_SERIAL_NUMBER, default=0): cv.uint32_t,
         cv.Optional(CONF_PORT, default=8899): cv.port,
         cv.Optional(CONF_MODBUS_ADDRESS, default=1): cv.uint8_t,
+        # Registers this close together are fetched in one request; the unused
+        # ones in between are ignored.
+        cv.Optional(CONF_MAX_REGISTER_GAP, default=16): cv.int_range(min=0, max=59),
     }
 ).extend(cv.polling_component_schema("30s"))
 
@@ -47,3 +51,4 @@ async def to_code(config):
     cg.add(var.set_port(config[CONF_PORT]))
     cg.add(var.set_serial_number(config[CONF_SERIAL_NUMBER]))
     cg.add(var.set_modbus_address(config[CONF_MODBUS_ADDRESS]))
+    cg.add(var.set_max_register_gap(config[CONF_MAX_REGISTER_GAP]))

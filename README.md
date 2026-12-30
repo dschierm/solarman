@@ -82,7 +82,12 @@ Load only one of them; the 16K file already includes the shared one.
 | `scale`, `offset` | `1`, `0` | Published value = raw * scale + offset |
 
 Registers up to 16 apart are fetched together (at most 60 per request), so
-many sensors cost only a few requests per update.
+many sensors cost only a few requests per update. Set `max_register_gap` in the
+`solarman:` block to change the 16, e.g. so that values which belong together
+are always read at the same moment.
+
+Other programs may read the same logger at the same time. Some loggers send
+every reply to all connected clients; replies meant for others are skipped.
 
 ## Protocol notes
 
